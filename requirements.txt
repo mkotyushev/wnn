@@ -3,9 +3,7 @@ matplotlib==3.10.6
 tqdm==4.67.1
 pyarrow==21.0.0
 --extra-index-url https://download.pytorch.org/whl/cu128
-torchao==0.13.0
 torch==2.8.0+cu128
-torchtune==0.6.1
 lightning[extra]==2.5.5
 wandb==0.22.0
 scikit-learn==1.7.2

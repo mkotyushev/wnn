@@ -1,8 +1,8 @@
 import torch
 import torch.nn as nn
-from dataclasses import dataclass
-from torchtune.modules import RotaryPositionalEmbeddings
 from typing import Literal
+
+from src.model.rpe import RotaryPositionalEmbeddings
 
 
 class FeedForward(nn.Module):
