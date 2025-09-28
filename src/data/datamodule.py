@@ -89,7 +89,7 @@ class WnnDataModule(pl.LightningDataModule):
     def val_dataloader(self):
         return DataLoader(
             self._val_ds,
-            batch_size=8,  # to fit in GPU memory
+            batch_size=4,  # to fit in GPU memory
             shuffle=False,
             drop_last=False,
             num_workers=self.hparams.num_workers,
