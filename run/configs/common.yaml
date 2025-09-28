@@ -4,9 +4,9 @@ data:
   class_path: src.data.datamodule.WnnDataModule
   init_args:
     input_filepath: data/competition_package/datasets/train.parquet
-    window: 128
-    stride: 64
-    batch_size: 8
+    window: 63
+    stride: 1
+    batch_size: 256
     num_workers: 4
     n_folds: 5
     fold_idx: 0
@@ -15,12 +15,12 @@ data:
 model:
   class_path: src.model.module.STTLitModule
   init_args:
-    d_model: 256
-    n_heads: 8
-    n_layers: 6
+    d_model: 64
+    n_heads: 2
+    n_layers: 2
     dropout: 0.10
     mask_ratio: 0.15
-    block_len: 12
+    block_len: 6
     loss_type: huber
     optimizer_init:
       class_path: torch.optim.AdamW
@@ -52,7 +52,7 @@ trainer:
   precision: 16-mixed
   log_every_n_steps: 1
   gradient_clip_val: 5.0
-  accumulate_grad_batches: 4
+  accumulate_grad_batches: 1
   default_root_dir: .
   limit_train_batches: null
   limit_val_batches: null
