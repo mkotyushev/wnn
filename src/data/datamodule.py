@@ -11,10 +11,10 @@ from src.data.constants import N_T
 
 def _sanity_checks(df: pd.DataFrame):
     assert df['step_in_seq'].min() == 0
-    assert df['step_in_seq'].max() == 999
-    assert df['step_in_seq'].nunique() == 1000
+    assert df['step_in_seq'].max() == N_T - 1
+    assert df['step_in_seq'].nunique() == N_T
     vc = df['seq_ix'].value_counts()
-    assert vc.min() == vc.max() == 1000
+    assert vc.min() == vc.max() == N_T
     vc = df['step_in_seq'].value_counts()
     assert vc.min() == vc.max() == df['seq_ix'].nunique()
 
@@ -45,7 +45,7 @@ class WnnDataModule(pl.LightningDataModule):
         # N - 1 = 31
 
         # The dataset is sorted by seq_ix, step_in_seq
-        # each sequence has 1000 steps
+        # each sequence has N_T steps
         df: pd.DataFrame = pd.read_parquet(self.hparams.input_filepath)
         df = df.sort_values(by=['seq_ix', 'step_in_seq']).reset_index(drop=True)
         _sanity_checks(df)
@@ -65,11 +65,11 @@ class WnnDataModule(pl.LightningDataModule):
 
         # Convert to numpy arrays
         feature_cols = [f'{i}' for i in range(32)]
-        data_train = df_train[feature_cols].values  # (num_seqs * 1000, 32)
-        data_val = df_val[feature_cols].values  # (num_seqs * 1000, 32)
+        data_train = df_train[feature_cols].values  # (num_seqs * N_T, 32)
+        data_val = df_val[feature_cols].values  # (num_seqs * N_T, 32)
 
-        data_train = data_train.reshape((-1, 1000, len(feature_cols)))  # (num_seqs, 1000, 32)
-        data_val = data_val.reshape((-1, 1000, len(feature_cols)))  # (num_seqs, 1000, 32)
+        data_train = data_train.reshape((-1, N_T, len(feature_cols)))  # (num_seqs, N_T, 32)
+        data_val = data_val.reshape((-1, N_T, len(feature_cols)))  # (num_seqs, N_T, 32)
 
         # Create datasets
         self._train_ds = WnnDataset(data=data_train, window=self.hparams.window, stride=self.hparams.stride)
