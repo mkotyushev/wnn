@@ -20,10 +20,15 @@ class PredictionModel:
     """
 
     def __init__(self):
-        state_dict = torch.load('state_dict.pth')
-        with open('hparams.json', 'r') as f:
-            hparams = json.load(f)
-        self.model = STTransformer(**hparams)
+        ckpt = torch.load('ckpt.pth', weights_only=False)
+        state_dict = ckpt['state_dict']
+        hparams = ckpt['hyper_parameters']
+        self.model = STTransformer(
+            d_model=hparams['d_model'],
+            n_heads=hparams['n_heads'],
+            n_layers=hparams['n_layers'],
+            dropout=hparams['dropout']
+        )
         self.model.load_state_dict(state_dict)
         self.model.eval()
 
