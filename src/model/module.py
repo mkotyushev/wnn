@@ -7,7 +7,7 @@ from torchmetrics import R2Score
 
 from src.utils.utils import make_ss_mask, masked_loss, masked_mae, state_norm
 from src.model.stt import STTransformer
-from src.data.constants import N_SENSORS, NEED_PRED_START
+from src.data.constants import N_SENSORS, NEED_PRED_START, DIV
 
 
 class STTLitModule(pl.LightningModule):
@@ -60,7 +60,7 @@ class STTLitModule(pl.LightningModule):
 
     def forward(self, x: torch.Tensor, input_mask: torch.BoolTensor = None) -> torch.Tensor:
         assert self.model is not None, "Model not initialized yet."
-        return self.model(x, input_mask)
+        return self.model(x / DIV, input_mask) * DIV
     
     def _step(self, batch, batch_idx):
         x = batch['data']  # [B, T, N]
