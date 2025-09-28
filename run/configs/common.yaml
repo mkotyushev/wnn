@@ -67,8 +67,8 @@ trainer:
   callbacks:
     - class_path: lightning.pytorch.callbacks.ModelCheckpoint
       init_args:
-        monitor: val/loss_tc
-        mode: min
+        monitor: val/r2
+        mode: max
         save_top_k: 1
         save_last: true
         filename: stt-{epoch:02d}

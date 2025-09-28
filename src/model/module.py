@@ -3,6 +3,7 @@ import lightning.pytorch as pl
 from typing import Optional, Dict, Any, Literal
 from lightning.pytorch.cli import instantiate_class
 from lightning.pytorch.utilities import grad_norm
+from torchmetrics import R2Score
 
 from src.utils.utils import make_ss_mask, masked_loss, masked_mae, state_norm
 from src.model.stt import STTransformer
@@ -41,6 +42,7 @@ class STTLitModule(pl.LightningModule):
         super().__init__()
         self.save_hyperparameters()
         self.model: Optional[STTransformer] = None
+        self.metric = R2Score(multioutput='raw_values')
 
     def setup(self, stage: Optional[str] = None):
         self.model = STTransformer(
@@ -65,22 +67,22 @@ class STTLitModule(pl.LightningModule):
 
         # Spatio-temporal masked input modeling
         input_mask = make_ss_mask(x, mask_ratio=self.hparams.mask_ratio, mode="mixed", block_len=self.hparams.block_len)
-        y_hat = self(x, input_mask=input_mask)  # [B, T, N]
-        loss_stm = masked_loss(y_hat, x, mask=input_mask, loss_type=self.hparams.loss_type)
+        y_stm_hat = self(x, input_mask=input_mask)  # [B, T, N]
+        loss_stm = masked_loss(y_stm_hat, x, mask=input_mask, loss_type=self.hparams.loss_type)
 
         # Metrics
         with torch.no_grad():
-            mae_stm_nv = masked_mae(y_hat, x, input_mask)
-            mae_stm_v = masked_mae(y_hat, x, ~input_mask)
+            mae_stm_nv = masked_mae(y_stm_hat, x, input_mask)
+            mae_stm_v = masked_mae(y_stm_hat, x, ~input_mask)
         
         # Temporal causal input modeling, no input_mask is provided, temporally causal attention is used
-        y_hat = self(x, input_mask=None)  # [B, T + 1, N]
-        loss_tc = masked_loss(y_hat[:, :-1, :], x, mask=None, loss_type=self.hparams.loss_type)
+        y_tc_hat = self(x, input_mask=None)  # [B, T + 1, N]
+        loss_tc = masked_loss(y_tc_hat[:, :-1, :], x, mask=None, loss_type=self.hparams.loss_type)
 
-        return loss_stm, loss_tc, mae_stm_nv, mae_stm_v
+        return y_stm_hat, y_tc_hat, loss_stm, loss_tc, mae_stm_nv, mae_stm_v
 
     def training_step(self, batch, batch_idx):
-        loss_stm, loss_tc, mae_stm_nv, mae_stm_v = self._step(batch, batch_idx)
+        *_, loss_stm, loss_tc, mae_stm_nv, mae_stm_v = self._step(batch, batch_idx)
         loss = loss_stm + loss_tc
 
         self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True)
@@ -92,16 +94,35 @@ class STTLitModule(pl.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx):
-        loss_stm, loss_tc, mae_stm_nv, mae_stm_v = self._step(batch, batch_idx)
+        _, y_tc_hat, loss_stm, loss_tc, mae_stm_nv, mae_stm_v = self._step(batch, batch_idx)
         loss = loss_stm + loss_tc
 
-        self.log("val/loss", loss, on_step=True, on_epoch=True, prog_bar=True)
-        self.log("val/loss_stm", loss_stm, on_step=True, on_epoch=True, prog_bar=False)
-        self.log("val/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=False)
-        self.log("val/mae_stm_nv",  mae_stm_nv,  on_step=True, on_epoch=True, prog_bar=False)
-        self.log("val/mae_stm_v",  mae_stm_v,  on_step=True, on_epoch=True, prog_bar=False)
+        # R^2 score for temporal causal prediction
+        with torch.no_grad():
+            x = batch['data']  # [B, T, N]
+            y_tc_hat = y_tc_hat[:, :-1, :]  # [B, T, N]
+
+            # Only evaluate according to NEED_PRED_START
+            y_tc = x[:, NEED_PRED_START:, :]
+            y_tc_hat = y_tc_hat[:, NEED_PRED_START:, :]
+
+            y_tc = y_tc.reshape(-1, N_SENSORS)
+            y_tc_hat = y_tc_hat.reshape(-1, N_SENSORS)
+
+            self.metric.update(y_tc_hat, y_tc)
+
+        self.log("val/loss", loss, on_step=False, on_epoch=True, prog_bar=True)
+        self.log("val/loss_stm", loss_stm, on_step=False, on_epoch=True, prog_bar=False)
+        self.log("val/loss_tc", loss_tc, on_step=False, on_epoch=True, prog_bar=False)
+        self.log("val/mae_stm_nv",  mae_stm_nv, on_step=False, on_epoch=True, prog_bar=False)
+        self.log("val/mae_stm_v",  mae_stm_v, on_step=False, on_epoch=True, prog_bar=False)
 
         return loss
+    
+    def on_validation_epoch_end(self):
+        r2 = self.metric.compute().mean().item()
+        self.log("val/r2", r2, prog_bar=True)
+        self.metric.reset()
     
     def build_parameter_groups(self):
         """Get parameter groups for optimizer."""
