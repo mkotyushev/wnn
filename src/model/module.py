@@ -1,0 +1,161 @@
+import torch
+import lightning.pytorch as pl
+from typing import Optional, Dict, Any, Literal
+from lightning.pytorch.cli import instantiate_class
+from lightning.pytorch.utilities import grad_norm
+
+from src.utils.utils import make_ss_mask, masked_loss, masked_mae, state_norm
+from src.model.stt import STTransformer
+from src.data.constants import N_SENSORS, NEED_PRED_START
+
+
+class STTLitModule(pl.LightningModule):
+    """
+    LightningModule wrapper around STTransformer.
+    Model is instantiated lazily in setup() once DataModule reveals N (#sensors) and C (#channels).
+    """
+    def __init__(
+        self,
+
+        window: int = 128,
+
+        # STT backbone
+        d_model: int = 256,
+        n_heads: int = 8,
+        n_layers: int = 6,
+        dropout: float = 0.1,
+
+        # SSL masking
+        mask_ratio: float = 0.15,
+        block_len: int = 12,
+        loss_type: str = "huber",   # "huber" or "mse"
+
+        # Optimizer
+        optimizer_init: Optional[Dict[str, Any]] = None,
+        lr_scheduler_init: Optional[Dict[str, Any]] = None,
+        pl_lrs_cfg: Optional[Dict[str, Any]] = None,
+
+        # Logging
+        log_norm_verbose: bool = False,
+    ):
+        super().__init__()
+        self.save_hyperparameters()
+        self.model: Optional[STTransformer] = None
+
+    def setup(self, stage: Optional[str] = None):
+        self.model = STTransformer(
+            d_model=self.hparams.d_model,
+            n_heads=self.hparams.n_heads,
+            n_layers=self.hparams.n_layers,
+            dropout=self.hparams.dropout,
+        )
+
+        # allow Lightning to infer params for logging
+        self.example_input_array = (
+            torch.zeros(16, self.hparams.window, N_SENSORS),  # x
+            None
+        )
+
+    def forward(self, x: torch.Tensor, input_mask: torch.BoolTensor = None, mode: Literal['stm', 'tc', 'infrence'] = 'inference') -> torch.Tensor:
+        assert self.model is not None, "Model not initialized yet."
+        return self.model(x, input_mask, mode)
+
+    def training_step(self, batch, batch_idx):
+        x = batch['data']  # [B, T, N]
+
+        # Spatio-temporal masked input modeling
+        input_mask = make_ss_mask(x, mask_ratio=self.hparams.mask_ratio, mode="mixed", block_len=self.hparams.block_len)
+        X_stm = torch.where(input_mask, x, torch.nan)  # allow no peeking at masked values
+        y_hat = self(X_stm, input_mask=input_mask, mode='stm')  # [B, T, N]
+        loss_stm = masked_loss(y_hat, x, mask=input_mask, loss_type=self.hparams.loss_type)
+
+        # Metrics
+        with torch.no_grad():
+            mae_stm_nv = masked_mae(y_hat, x, input_mask)
+            mae_stm_v = masked_mae(y_hat, x, ~input_mask)
+        
+        # Temporal causal input modeling, no input_mask is provided, temporally causal attention is used
+        y_hat = self(x, input_mask=None, mode='tc')  # [B, T, N]
+        loss_tc = masked_loss(y_hat, x, mask=None, loss_type=self.hparams.loss_type)
+
+        loss = loss_stm + loss_tc
+        self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True)
+        self.log("train/loss_stm", loss_stm, on_step=True, on_epoch=True, prog_bar=False)
+        self.log("train/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=False)
+        self.log("train/mae_stm_nv",  mae_stm_nv,  on_step=True, on_epoch=True, prog_bar=False)
+        self.log("train/mae_stm_v",  mae_stm_v,  on_step=True, on_epoch=True, prog_bar=False)
+
+        return loss
+
+    def validation_step(self, batch, batch_idx):
+        x = batch['data']  # [B, T, N]
+
+        # TC only during validation
+        y_hat = self(x, input_mask=None, mode='inference')  # [B, T, N]
+        loss_tc = masked_loss(y_hat[:, NEED_PRED_START:, :], x[:, NEED_PRED_START:, :], mask=None, loss_type=self.hparams.loss_type)
+        self.log("val/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=False)
+
+        return loss_tc
+    
+    def build_parameter_groups(self):
+        """Get parameter groups for optimizer."""
+        grouped_parameters = [
+            {
+                'params': self.parameters(), 
+                'lr': self.hparams.optimizer_init['init_args']['lr']
+            }
+        ]
+        return grouped_parameters
+
+    def configure_optimizer(self):
+        optimizer = instantiate_class(args=self.build_parameter_groups(), init=self.hparams.optimizer_init)
+        return optimizer
+
+    def configure_lr_scheduler(self, optimizer):
+        # Convert milestones from total persents to steps
+        # for PiecewiceFactorsLRScheduler
+        if (
+            'PiecewiceFactorsLRScheduler' in self.hparams.lr_scheduler_init['class_path'] and
+            self.hparams.pl_lrs_cfg['interval'] == 'step'
+        ):
+            total_steps = len(self.trainer.fit_loop._data_source.dataloader()) * self.trainer.max_epochs
+            grad_accum_steps = self.trainer.accumulate_grad_batches
+            self.hparams.lr_scheduler_init['init_args']['milestones'] = [
+                int(milestone * total_steps / grad_accum_steps) 
+                for milestone in self.hparams.lr_scheduler_init['init_args']['milestones']
+            ]
+        
+        scheduler = instantiate_class(args=optimizer, init=self.hparams.lr_scheduler_init)
+        scheduler = {
+            "scheduler": scheduler,
+            **self.hparams.pl_lrs_cfg,
+        }
+
+        return scheduler
+
+    def configure_optimizers(self):
+        optimizer = self.configure_optimizer()
+        if self.hparams.lr_scheduler_init is None:
+            return optimizer
+
+        scheduler = self.configure_lr_scheduler(optimizer)
+
+        return [optimizer], [scheduler]
+
+    def on_before_optimizer_step(self, optimizer):
+        """Log gradient norms."""
+        # Compute the 2-norm for each layer
+        # If using mixed precision, the gradients are already unscaled here
+        norms = grad_norm(self, norm_type=2)
+        if self.hparams.log_norm_verbose:
+            self.log_dict(norms)
+        else:
+            if 'grad_2.0_norm_total' in norms:
+                self.log('grad_2.0_norm_total', norms['grad_2.0_norm_total'])
+
+        norms = state_norm(self, norm_type=2)
+        if self.hparams.log_norm_verbose:
+            self.log_dict(norms)
+        else:
+            if 'state_2.0_norm_total' in norms:
+                self.log('state_2.0_norm_total', norms['state_2.0_norm_total'])
