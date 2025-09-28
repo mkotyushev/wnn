@@ -93,7 +93,7 @@ class STTLitModule(pl.LightningModule):
         # TC only during validation
         y_hat = self(x, input_mask=None, mode='inference')  # [B, T, N]
         loss_tc = masked_loss(y_hat[:, NEED_PRED_START:, :], x[:, NEED_PRED_START:, :], mask=None, loss_type=self.hparams.loss_type)
-        self.log("val/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=False)
+        self.log("val/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=True)
 
         return loss_tc
     
