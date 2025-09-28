@@ -56,17 +56,16 @@ class STTLitModule(pl.LightningModule):
             None
         )
 
-    def forward(self, x: torch.Tensor, input_mask: torch.BoolTensor = None, mode: Literal['stm', 'tc', 'infrence'] = 'inference') -> torch.Tensor:
+    def forward(self, x: torch.Tensor, input_mask: torch.BoolTensor = None) -> torch.Tensor:
         assert self.model is not None, "Model not initialized yet."
-        return self.model(x, input_mask, mode)
-
-    def training_step(self, batch, batch_idx):
+        return self.model(x, input_mask)
+    
+    def _step(self, batch, batch_idx):
         x = batch['data']  # [B, T, N]
 
         # Spatio-temporal masked input modeling
         input_mask = make_ss_mask(x, mask_ratio=self.hparams.mask_ratio, mode="mixed", block_len=self.hparams.block_len)
-        X_stm = torch.where(input_mask, x, torch.nan)  # allow no peeking at masked values
-        y_hat = self(X_stm, input_mask=input_mask, mode='stm')  # [B, T, N]
+        y_hat = self(x, input_mask=input_mask)  # [B, T, N]
         loss_stm = masked_loss(y_hat, x, mask=input_mask, loss_type=self.hparams.loss_type)
 
         # Metrics
@@ -75,10 +74,15 @@ class STTLitModule(pl.LightningModule):
             mae_stm_v = masked_mae(y_hat, x, ~input_mask)
         
         # Temporal causal input modeling, no input_mask is provided, temporally causal attention is used
-        y_hat = self(x, input_mask=None, mode='tc')  # [B, T, N]
-        loss_tc = masked_loss(y_hat, x, mask=None, loss_type=self.hparams.loss_type)
+        y_hat = self(x, input_mask=None)  # [B, T + 1, N]
+        loss_tc = masked_loss(y_hat[:, :-1, :], x, mask=None, loss_type=self.hparams.loss_type)
 
+        return loss_stm, loss_tc, mae_stm_nv, mae_stm_v
+
+    def training_step(self, batch, batch_idx):
+        loss_stm, loss_tc, mae_stm_nv, mae_stm_v = self._step(batch, batch_idx)
         loss = loss_stm + loss_tc
+
         self.log("train/loss", loss, on_step=True, on_epoch=True, prog_bar=True)
         self.log("train/loss_stm", loss_stm, on_step=True, on_epoch=True, prog_bar=False)
         self.log("train/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=False)
@@ -88,14 +92,16 @@ class STTLitModule(pl.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx):
-        x = batch['data']  # [B, T, N]
+        loss_stm, loss_tc, mae_stm_nv, mae_stm_v = self._step(batch, batch_idx)
+        loss = loss_stm + loss_tc
 
-        # TC only during validation
-        y_hat = self(x, input_mask=None, mode='inference')  # [B, T, N]
-        loss_tc = masked_loss(y_hat[:, NEED_PRED_START:, :], x[:, NEED_PRED_START:, :], mask=None, loss_type=self.hparams.loss_type)
-        self.log("val/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=True)
+        self.log("val/loss", loss, on_step=True, on_epoch=True, prog_bar=True)
+        self.log("val/loss_stm", loss_stm, on_step=True, on_epoch=True, prog_bar=False)
+        self.log("val/loss_tc", loss_tc, on_step=True, on_epoch=True, prog_bar=False)
+        self.log("val/mae_stm_nv",  mae_stm_nv,  on_step=True, on_epoch=True, prog_bar=False)
+        self.log("val/mae_stm_v",  mae_stm_v,  on_step=True, on_epoch=True, prog_bar=False)
 
-        return loss_tc
+        return loss
     
     def build_parameter_groups(self):
         """Get parameter groups for optimizer."""
